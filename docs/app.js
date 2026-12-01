@@ -119,10 +119,10 @@ function navigate(view, id) {
 async function route() {
   const version = ++routeVersion;
   const [requestedView, encodedId] = location.hash.slice(1).split('/');
-  const known = ['home','books','new','studio','contribute','preview','example'];
+  const known = ['home','books','new','studio','contribute','preview','example','layout'];
   const view = known.includes(requestedView) ? requestedView : 'home';
   let book;
-  if (['studio','contribute','preview'].includes(view)) {
+  if (['studio','contribute','preview','layout'].includes(view)) {
     const id = encodedId ? decodeURIComponent(encodedId) : '';
     const stored = id ? await readBooks(id) : undefined;
     if (version !== routeVersion) return;
@@ -141,6 +141,7 @@ async function route() {
   if (view === 'studio') renderStudio();
   if (view === 'contribute') renderForm();
   if (view === 'preview') renderPreview();
+  if (view === 'layout') await renderLayout();
   window.scrollTo({top:0});
 }
 async function renderBooks(version) {
@@ -447,6 +448,7 @@ el('entryForm').onsubmit = async event => {
 el('entryKind').onchange = chooseKind;
 el('openContribution').onclick = startContribution;
 el('openInvitation').onclick = startContribution;
+el('openLayout').onclick = () => navigate('layout',currentBook.id);
 el('openPreview').onclick = () => navigate('preview',currentBook.id);
 el('cancelEntry').onclick = () => navigate('studio',currentBook.id);
 el('finishContribution').onclick = () => navigate('studio',currentBook.id);
@@ -472,7 +474,239 @@ el('loadExample').onclick = async () => {
   finally { el('loadExample').disabled = false; }
 };
 window.addEventListener('hashchange',() => route().catch(report));
+setupLayout();
 database = openDatabase();
 // Attach a rejection handler immediately, including on the landing page.
 database.catch(report);
 route().catch(report);
+
+
+// The layout editor stores settings and media with the existing local book.
+const layoutDefaults = {template:'classic',size:'a5',font:'serif',fontSize:11,leading:1.55,margin:18,accent:'#7053a0'};
+let layoutSelectedEntry = '';
+let layoutPaintVersion = 0;
+let layoutSaveQueue = Promise.resolve();
+function layoutSettings() { return {...layoutDefaults,...currentBook.layout}; }
+function setupLayout() {
+  const fields = {layoutTemplate:'template',layoutSize:'size',layoutFont:'font',layoutFontSize:'fontSize',layoutLeading:'leading',layoutMargin:'margin',layoutAccent:'accent'};
+  for (const [id,key] of Object.entries(fields)) {
+    el(id).onchange = () => queueLayoutSave(async () => {
+      const value = ['fontSize','leading','margin'].includes(key) ? Number(el(id).value) : el(id).value;
+      currentBook = await changeBook(currentBook.id,book => ({...book,layout:{...layoutDefaults,...book.layout,[key]:value}}));
+      await renderLayout();
+    });
+    if (['fontSize','leading','margin'].includes(key)) el(id).oninput = () => updateLayoutLabels();
+  }
+  el('layoutTitle').onchange = () => queueLayoutSave(async () => {
+    const title = el('layoutTitle').value.trim();
+    if (!title) return;
+    currentBook = await changeBook(currentBook.id,book => ({...book,title}));
+    await renderLayout();
+  });
+  el('layoutEntry').onchange = () => { layoutSelectedEntry=el('layoutEntry').value; renderLayoutEntry(); };
+  for (const [id,key] of [['layoutPicturePosition','position'],['layoutPictureSize','size']]) el(id).onchange = () => queueLayoutSave(async () => {
+    const selected=layoutSelectedEntry,value=el(id).value;
+    currentBook=await changeBook(currentBook.id,book => {
+      book.entries=book.entries.map(e => e.id===selected ? {...e,layout:{...e.layout,[key]:value}} : e);
+      return book;
+    });
+    await paintLayout();
+  });
+  el('layoutSaveEntry').onclick = () => queueLayoutSave(async () => {
+    const selected=layoutSelectedEntry,title=el('layoutEntryTitle').value.trim(),text=el('layoutEntryText').value;
+    currentBook=await changeBook(currentBook.id,book => {
+      book.entries=book.entries.map(e => e.id===selected ? {...e,title,...(e.kind==='recipe' ? {memory:text} : {story:text})} : e);
+      return book;
+    });
+    await renderLayout();
+  });
+  for (const [id,offset] of [['layoutMoveUp',-1],['layoutMoveDown',1]]) el(id).onclick = () => queueLayoutSave(async () => {
+    const selected=layoutSelectedEntry;
+    currentBook=await changeBook(currentBook.id,book => {
+      const entries=orderedEntries(book),index=entries.findIndex(e => e.id===selected),target=index+offset;
+      if (target>=0 && target<entries.length) [entries[index],entries[target]]=[entries[target],entries[index]];
+      return {...book,entries,order:'manual'};
+    });
+    await renderLayout();
+  });
+  el('layoutCoverImage').onchange = () => queueLayoutSave(async () => {
+    const file=el('layoutCoverImage').files[0];
+    if (!file) return;
+    if (!['image/jpeg','image/png','image/webp'].includes(file.type) || file.size>10*1024*1024) throw new Error('Выберите JPG, PNG или WebP размером до 10 МБ.');
+    currentBook=await changeBook(currentBook.id,book => ({...book,layoutCoverImage:file}));
+    await renderLayout();
+  });
+  el('layoutRemoveCover').onclick=() => queueLayoutSave(async () => {
+    currentBook=await changeBook(currentBook.id,book => {delete book.layoutCoverImage;return book;});
+    await renderLayout();
+  });
+  el('layoutPrint').onclick=async () => {
+    await layoutSaveQueue;
+    if (location.hash.split('/')[0]!=='#layout') return;
+    document.body.classList.add('print-layout');
+    document.title=currentBook.title;
+    window.print();
+  };
+  window.addEventListener('afterprint',() => {document.body.classList.remove('print-layout');document.title='На память — книга из ваших историй';});
+  el('layoutBackup').onclick=() => exportLayoutProject().catch(report);
+  el('layoutImport').onchange=() => importLayoutProject(el('layoutImport').files[0]).catch(error => toast(error.message));
+}
+function queueLayoutSave(action) {
+  el('layoutSaved').textContent='Сохраняем…';
+  layoutSaveQueue=layoutSaveQueue.then(action).then(() => {
+    el('layoutSaved').textContent='Сохранено в этом браузере. Для переноса скачайте проект.';
+  }).catch(error => {console.error(error);el('layoutSaved').textContent='Не удалось сохранить: '+error.message;});
+  return layoutSaveQueue;
+}
+function updateLayoutLabels() {
+  el('layoutFontValue').textContent=el('layoutFontSize').value+' пт';
+  el('layoutLeadingValue').textContent=el('layoutLeading').value;
+  el('layoutMarginValue').textContent=el('layoutMargin').value+' мм';
+}
+async function renderLayout() {
+  el('layoutBack').href=bookLink('studio');
+  const settings=layoutSettings();
+  el('layoutTitle').value=currentBook.title;
+  for (const [id,key] of Object.entries({layoutTemplate:'template',layoutSize:'size',layoutFont:'font',layoutFontSize:'fontSize',layoutLeading:'leading',layoutMargin:'margin',layoutAccent:'accent'})) el(id).value=settings[key];
+  updateLayoutLabels();
+  el('layoutRemoveCover').hidden=!currentBook.layoutCoverImage;
+  const select=el('layoutEntry');select.replaceChildren();
+  const entries=orderedEntries(currentBook);
+  if (!entries.some(e => e.id===layoutSelectedEntry)) layoutSelectedEntry=entries[0]?.id || '';
+  for (const entry of entries) {
+    const option=node('option',entry.author+' · '+(entry.title || 'Без названия'));
+    option.value=entry.id;select.append(option);
+  }
+  select.value=layoutSelectedEntry;
+  renderLayoutEntry();
+  await paintLayout();
+}
+function renderLayoutEntry() {
+  const entries=orderedEntries(currentBook),entry=entries.find(e => e.id===layoutSelectedEntry);
+  for (const id of ['layoutPicturePosition','layoutPictureSize','layoutEntryTitle','layoutEntryText','layoutSaveEntry']) el(id).disabled=!entry;
+  el('layoutEntryTitle').value=entry?.title || '';
+  el('layoutEntryText').value=entry ? (entry.kind==='recipe' ? entry.memory || '' : entry.story || '') : '';
+  el('layoutPicturePosition').value=entry?.layout?.position || 'top';
+  el('layoutPictureSize').value=entry?.layout?.size || 'medium';
+  el('layoutMoveUp').disabled=!entry || entries[0]?.id===entry.id;
+  el('layoutMoveDown').disabled=!entry || entries.at(-1)?.id===entry.id;
+}
+function layoutBodyText(entry) {
+  if (entry.kind!=='recipe') return entry.story || 'Аудиоистория: добавьте расшифровку в материалах книги перед печатью.';
+  return [entry.memory,entry.ingredients ? 'Ингредиенты\n'+entry.ingredients : '',entry.method ? 'Как приготовить\n'+entry.method : ''].filter(Boolean).join('\n\n');
+}
+async function paintLayout() {
+  const version=++layoutPaintVersion,book=currentBook,settings=layoutSettings();
+  const root=el('layoutPages');root.replaceChildren();clearAssets();
+  root.className='layout-document template-'+settings.template+' size-'+settings.size;
+  root.style.setProperty('--book-font',settings.font==='sans' ? 'Arial, sans-serif' : 'Georgia, serif');
+  root.style.setProperty('--book-font-size',settings.fontSize+'pt');
+  root.style.setProperty('--book-leading',settings.leading);
+  root.style.setProperty('--book-margin',settings.margin+'mm');
+  root.style.setProperty('--book-accent',settings.accent);
+  const printStyle=el('layoutPrintStyle') || document.head.appendChild(Object.assign(document.createElement('style'),{id:'layoutPrintStyle'}));
+  printStyle.textContent='@page { size: '+(settings.size==='square' ? '200mm 200mm' : '148mm 210mm')+'; margin:0; }';
+  let count=0;
+  function newPage(entry,continuation=false) {
+    const page=node('article',undefined,'layout-page');
+    const body=node('div',undefined,'layout-page-content');
+    if (entry) {
+      body.append(node('p',[entry.author,entry.relation].filter(Boolean).join(' · '),'layout-author'));
+      body.append(node('h2',(entry.title || (entry.kind==='recipe' ? 'Семейный рецепт' : 'Воспоминание'))+(continuation ? ' · продолжение' : '')));
+    }
+    page.append(body,node('div',String(++count),'layout-page-number'));root.append(page);return body;
+  }
+  const cover=newPage();cover.parentElement.classList.add('layout-title-page');
+  cover.append(node('p','ИСТОРИИ БЛИЗКИХ','layout-author'),node('h2',book.title));
+  if (book.layoutCoverImage) {
+    const image=node('img');image.src=imageUrl(book.layoutCoverImage);image.className='layout-cover-photo';image.alt='Фото на обложке';cover.append(image);
+  }
+  cover.append(node('p',book.occasionDate ? new Date(book.occasionDate+'T12:00:00').toLocaleDateString('ru-RU') : 'Книга воспоминаний','layout-cover-date'));
+  const imagePromises=[];
+  for (const entry of orderedEntries(book)) {
+    let body=newPage(entry),position=entry.layout?.position || 'top',picture;
+    if (entry.picture && position!=='none') {
+      picture=node('figure',undefined,'layout-story-photo position-'+position+' photo-'+(entry.layout?.size || 'medium'));
+      const image=node('img');image.alt=entry.caption || 'Изображение к истории '+entry.author;image.src=imageUrl(entry.picture);
+      picture.append(image);
+      if (entry.caption) picture.append(node('figcaption',entry.caption));
+      if (position!=='bottom') body.append(picture);
+      imagePromises.push(image.decode().catch(() => {}));
+    }
+    // Wait for the photograph before calculating its text capacity.
+    if (picture && position!=='bottom') await picture.querySelector('img').decode().catch(() => {});
+    if (version!==layoutPaintVersion || currentBook?.id!==book.id) return;
+    let rest=layoutBodyText(entry);
+    let loops=0;
+    while (rest.length && loops++<500) {
+      const paragraph=node('p','','layout-story-text');body.append(paragraph);
+      paragraph.textContent=rest;
+      if (body.scrollHeight<=body.clientHeight+1) { rest='';break; }
+      // Find the largest complete word that fits on this particular page.
+      const boundaries=[];
+      for (const match of rest.matchAll(/\s+/g)) boundaries.push(match.index);
+      boundaries.push(rest.length);
+      let low=0,high=boundaries.length-1,best=0;
+      while (low<=high) {
+        const mid=Math.floor((low+high)/2),length=boundaries[mid];paragraph.textContent=rest.slice(0,length);
+        if (body.scrollHeight<=body.clientHeight+1) {best=length;low=mid+1;} else high=mid-1;
+      }
+      if (!best) {
+        // A long unbroken word can be split; never silently discard text.
+        let lo=1,hi=rest.length;
+        while(lo<=hi) {const mid=Math.floor((lo+hi)/2);paragraph.textContent=rest.slice(0,mid);if(body.scrollHeight<=body.clientHeight+1){best=mid;lo=mid+1;}else hi=mid-1;}
+      }
+      if (!best) { paragraph.remove();body=newPage(entry,true);continue; }
+      let split=best;
+      const sentence=rest.slice(0,best).search(/[.!?][”»"']?\s+[^.!?]*$/);
+      if (sentence>best*.65) split=sentence+1;
+      paragraph.textContent=rest.slice(0,split);
+      rest=rest.slice(split).trimStart();
+      if(rest) body=newPage(entry,true);
+    }
+    if (rest) throw new Error('История слишком длинная для предпросмотра. Разделите её на главы.');
+    if (picture && position==='bottom') {
+      body.append(picture);await picture.querySelector('img').decode().catch(() => {});
+      if (body.scrollHeight>body.clientHeight+1) {picture.remove();body=newPage(entry,true);body.append(picture);}
+    }
+    if (entry.date) {
+      const date=node('p',entry.date,'layout-story-date');body.append(date);
+      if(body.scrollHeight>body.clientHeight+1){date.remove();body=newPage(entry,true);body.append(date);}
+    }
+  }
+  await Promise.all(imagePromises);
+  if(version!==layoutPaintVersion) return;
+  el('layoutPageCount').textContent=count+' стр. · '+(settings.size==='square' ? '200 × 200 мм' : 'A5');
+  el('layoutPrint').disabled=false;
+}
+async function blobToData(blob) {
+  if (!blob) return null;
+  return new Promise((resolve,reject) => {const reader=new FileReader();reader.onload=() => resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(blob);});
+}
+async function exportLayoutProject() {
+  await layoutSaveQueue;
+  const book={...currentBook,entries:await Promise.all(currentBook.entries.map(async e => ({...e,picture:await blobToData(e.picture),audio:await blobToData(e.audio)}))),layoutCoverImage:await blobToData(currentBook.layoutCoverImage)};
+  const url=URL.createObjectURL(new Blob([JSON.stringify({type:'na-pamyat-book',version:1,book})],{type:'application/json'}));
+  const link=node('a');link.href=url;link.download='na-pamyat-project.json';link.click();setTimeout(() => URL.revokeObjectURL(url),1000);
+}
+async function importLayoutProject(file) {
+  if(!file) return;
+  if(file.size>100*1024*1024) throw new Error('Размер проекта превышает 100 МБ.');
+  const data=JSON.parse(await file.text());
+  if(data.type!=='na-pamyat-book' || data.version!==1 || !data.book || !Array.isArray(data.book.entries) || typeof data.book.title!=='string' || data.book.entries.length>500) throw new Error('Выберите файл проекта «На память».');
+  async function media(value,kind) {
+    if(!value) return undefined;
+    if(typeof value!=='string' || !value.startsWith('data:'+kind+'/')) throw new Error('Неподдерживаемый медиафайл в проекте.');
+    const blob=await (await fetch(value)).blob();
+    if(blob.size>10*1024*1024) throw new Error('В проекте есть файл больше 10 МБ.');return blob;
+  }
+  const b=data.book;
+  const entries=await Promise.all(b.entries.map(async e => ({...e,id:crypto.randomUUID(),author:String(e.author || ''),relation:String(e.relation || ''),title:String(e.title || ''),story:String(e.story || ''),picture:await media(e.picture,'image'),audio:await media(e.audio,'audio')})));
+  const id=crypto.randomUUID();
+  const imported=normalizeBook({...b,id,entries,layoutCoverImage:await media(b.layoutCoverImage,'image')},id);
+  const settings={...layoutDefaults,...imported.layout};
+  settings.template=['classic','editorial','minimal'].includes(settings.template)?settings.template:'classic';settings.size=settings.size==='square'?'square':'a5';settings.font=settings.font==='sans'?'sans':'serif';
+  settings.fontSize=Math.max(10,Math.min(15,Number(settings.fontSize)||11));settings.margin=Math.max(12,Math.min(25,Number(settings.margin)||18));settings.leading=Math.max(1.3,Math.min(1.9,Number(settings.leading)||1.55));settings.accent=/^#[0-9a-f]{6}$/i.test(settings.accent)?settings.accent:layoutDefaults.accent;
+  imported.layout=settings;
+  await changeBook(id,() => imported);navigate('layout',id);toast('Проект открыт как новая книга.');
+}
